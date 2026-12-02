@@ -3,78 +3,82 @@ require("dotenv").config();
 
 const { NodeSDK } = require("@opentelemetry/sdk-node");
 const {
-  getNodeAutoInstrumentations,
+  getNodeAutoInstrumentations
 } = require("@opentelemetry/auto-instrumentations-node");
+
 const {
-  OTLPTraceExporter,
+  OTLPTraceExporter
 } = require("@opentelemetry/exporter-trace-otlp-http");
+
 const {
-  diag,
-  DiagConsoleLogger,
-  DiagLogLevel,
-} = require("@opentelemetry/api");
+  OTLPMetricExporter
+} = require("@opentelemetry/exporter-metrics-otlp-http");
 
-// Enable diagnostic logging
-diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.DEBUG);
+const {
+  PeriodicExportingMetricReader
+} = require("@opentelemetry/sdk-metrics");
 
-const endpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+const endpoint = process.env.GRAFANA_OTLP_ENDPOINT;
+const username = process.env.GRAFANA_CLOUD_USER;
+const token = process.env.GRAFANA_CLOUD_TOKEN;
 
-if (!endpoint) {
-  throw new Error("OTEL_EXPORTER_OTLP_ENDPOINT is missing");
+if (!endpoint || !username || !token) {
+  throw new Error("Missing Grafana Cloud environment variables");
 }
 
-const traceEndpoint =
-  process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ||
-  `${endpoint.replace(/\/$/, "")}/v1/traces`;
+const baseEndpoint = endpoint.replace(/\/+$/, "");
 
-const rawHeaders = process.env.OTEL_EXPORTER_OTLP_HEADERS || "";
+const authorization =
+  "Basic " +
+  Buffer.from(`${username}:${token}`).toString("base64");
 
-const headers = Object.fromEntries(
-  rawHeaders.split(",").filter(Boolean).map((item) => {
-    const separator = item.indexOf("=");
+const headers = {
+  Authorization: authorization
+};
 
-    if (separator === -1) {
-      throw new Error("Invalid OTLP header format");
-    }
+const traceExporter = new OTLPTraceExporter({
+  url: `${baseEndpoint}/v1/traces`,
+  headers
+});
 
-    return [
-      item.slice(0, separator).trim(),
-      item.slice(separator + 1).trim(),
-    ];
-  })
-);
-
-const exporter = new OTLPTraceExporter({
-  url: traceEndpoint,
-  headers,
+const metricExporter = new OTLPMetricExporter({
+  url: `${baseEndpoint}/v1/metrics`,
+  headers
 });
 
 const sdk = new NodeSDK({
-  traceExporter: exporter,
+  traceExporter,
+
+  metricReader: new PeriodicExportingMetricReader({
+    exporter: metricExporter,
+    exportIntervalMillis: 15000
+  }),
+
   instrumentations: [
     getNodeAutoInstrumentations({
       "@opentelemetry/instrumentation-net": {
-        enabled: false,
+        enabled: false
       },
-    }),
-  ],
+      "@opentelemetry/instrumentation-runtime-node": {
+        enabled: false
+      }
+    })
+  ]
 });
 
 sdk.start();
 
 console.log("RailWatch OpenTelemetry initialized");
-console.log("Trace endpoint:", traceEndpoint);
+console.log("Grafana Cloud OTLP configured");
 
 async function shutdown() {
   try {
     await sdk.shutdown();
-    console.log("OpenTelemetry shut down successfully");
+    console.log("OpenTelemetry shut down");
   } catch (error) {
-    console.error("OpenTelemetry shutdown failed:", error);
-  } finally {
-    process.exit(0);
+    console.error("OpenTelemetry shutdown error:", error);
   }
 }
 
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);
