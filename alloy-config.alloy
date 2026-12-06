@@ -1,0 +1,24 @@
+prometheus.scrape "railwatch" {
+  targets = [
+    {
+      __address__ = "127.0.0.1:3000",
+      job         = "railwatch",
+    },
+  ]
+
+  scrape_interval = "15s"
+  metrics_path    = "/metrics"
+
+  forward_to = [prometheus.remote_write.grafana.receiver]
+}
+
+prometheus.remote_write "grafana" {
+  endpoint {
+    url = sys.env("GRAFANA_PROMETHEUS_URL")
+
+    basic_auth {
+      username = sys.env("GRAFANA_PROMETHEUS_USERNAME")
+      password = sys.env("GRAFANA_PROMETHEUS_PASSWORD")
+    }
+  }
+}

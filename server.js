@@ -6,392 +6,625 @@ const cors = require("cors");
 const pino = require("pino");
 const client = require("prom-client");
 const crypto = require("crypto");
-const { trace } = require("@opentelemetry/api");
+const { trace, SpanStatusCode } = require("@opentelemetry/api");
 
 const app = express();
-
 app.use(cors());
 app.use(express.json());
 
-const logger = pino({
-    level: "info"
-});
-
+const logger = pino({ level: process.env.LOG_LEVEL || "info" });
 const tracer = trace.getTracer("railwatch-backend");
 
-// In-memory database for hackathon demo
 const bookings = new Map();
 const payments = new Map();
 const idempotencyKeys = new Map();
 
-// Prometheus metrics
-const register = new client.Registry();
+// ===============================
+// PROMETHEUS METRICS
+// ===============================
 
+const register = new client.Registry();
+client.collectDefaultMetrics({
+  register,
+  prefix: "railwatch_"
+});
 
 const bookingCounter = new client.Counter({
-    name: "railwatch_bookings_total",
-    help: "Total booking requests",
-    registers: [register]
+  name: "railwatch_bookings_total",
+  help: "Total booking operations by outcome",
+  labelNames: ["status"],
+  registers: [register]
 });
 
 const paymentCounter = new client.Counter({
-    name: "railwatch_payments_total",
-    help: "Total payment attempts",
-    labelNames: ["status"],
-    registers: [register]
+  name: "railwatch_payments_total",
+  help: "Total payment operations by outcome",
+  labelNames: ["status"],
+  registers: [register]
+});
+
+const transactionCounter = new client.Counter({
+  name: "railwatch_transactions_total",
+  help: "Total payment transactions by outcome",
+  labelNames: ["status"],
+  registers: [register]
 });
 
 const failureCounter = new client.Counter({
-    name: "railwatch_failures_total",
-    help: "Total simulated failures",
-    registers: [register]
+  name: "railwatch_failures_total",
+  help: "Application failures by component and reason",
+  labelNames: ["component", "reason"],
+  registers: [register]
+});
+
+const requestCounter = new client.Counter({
+  name: "railwatch_http_requests_total",
+  help: "HTTP requests by method, route and status",
+  labelNames: ["method", "route", "status"],
+  registers: [register]
 });
 
 const requestDuration = new client.Histogram({
-    name: "railwatch_http_request_duration_seconds",
-    help: "HTTP request duration",
-    labelNames: ["method", "route", "status"],
-    registers: [register]
+  name: "railwatch_http_request_duration_seconds",
+  help: "HTTP request duration in seconds",
+  labelNames: ["method", "route", "status"],
+  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
+  registers: [register]
 });
 
-// HTTP monitoring middleware
+const circuitBreakerState = new client.Gauge({
+  name: "railwatch_circuit_breaker_state",
+  help: "Circuit breaker state: 0=closed, 1=open, 2=half-open",
+  registers: [register]
+});
+
+const circuitBreakerFailures = new client.Gauge({
+  name: "railwatch_circuit_breaker_failures",
+  help: "Current consecutive payment failures",
+  registers: [register]
+});
+
+const bookingsInMemory = new client.Gauge({
+  name: "railwatch_bookings_in_memory",
+  help: "Current bookings held in memory",
+  registers: [register]
+});
+
+const paymentsInMemory = new client.Gauge({
+  name: "railwatch_payments_in_memory",
+  help: "Current payments held in memory",
+  registers: [register]
+});
+
+// ===============================
+// HTTP METRICS MIDDLEWARE
+// ===============================
+
+function metricRoute(req) {
+  if (req.route && req.route.path) {
+    return `${req.baseUrl || ""}${req.route.path}`;
+  }
+
+  if (req.path === "/") return "/";
+
+  return req.path.replace(/\/[0-9a-f-]{12,}/gi, "/:id");
+}
+
 app.use((req, res, next) => {
-    const start = process.hrtime();
+  const start = process.hrtime.bigint();
 
-    res.on("finish", () => {
-        const elapsed = process.hrtime(start);
-        const duration = elapsed[0] + elapsed[1] / 1e9;
+  res.on("finish", () => {
+    const duration =
+      Number(process.hrtime.bigint() - start) / 1e9;
 
-        requestDuration.observe(
-            {
-                method: req.method,
-                route: req.route?.path || req.path,
-                status: String(res.statusCode)
-            },
-            duration
-        );
+    const labels = {
+      method: req.method,
+      route: metricRoute(req),
+      status: String(res.statusCode)
+    };
 
-        logger.info({
-            method: req.method,
-            path: req.path,
-            status: res.statusCode,
-            duration
-        }, "HTTP request completed");
-    });
+    requestCounter.inc(labels);
+    requestDuration.observe(labels, duration);
 
-    next();
+    logger.info(
+      { ...labels, duration },
+      "HTTP request completed"
+    );
+  });
+
+  next();
 });
 
-// Circuit breaker
+// ===============================
+// CIRCUIT BREAKER
+// ===============================
+
 let failureCount = 0;
 let circuitOpen = false;
+let circuitHalfOpen = false;
 let circuitOpenedAt = 0;
+let halfOpenProbeInProgress = false;
 
 const FAILURE_THRESHOLD = 3;
 const RESET_TIMEOUT = 10000;
 
+function updateCircuitMetrics() {
+  circuitBreakerState.set(
+    circuitOpen ? 1 : circuitHalfOpen ? 2 : 0
+  );
+
+  circuitBreakerFailures.set(failureCount);
+}
+
 function checkCircuit() {
-    if (
-        circuitOpen &&
-        Date.now() - circuitOpenedAt >= RESET_TIMEOUT
-    ) {
-        circuitOpen = false;
-        failureCount = 0;
+  // Move OPEN to HALF_OPEN after timeout
+  if (
+    circuitOpen &&
+    Date.now() - circuitOpenedAt >= RESET_TIMEOUT
+  ) {
+    circuitOpen = false;
+    circuitHalfOpen = true;
+    halfOpenProbeInProgress = false;
 
-        logger.info("Circuit breaker moved to HALF-OPEN");
-        return;
+    logger.info("Circuit breaker moved to HALF-OPEN");
+    updateCircuitMetrics();
+  }
+
+  // Reject requests while OPEN
+  if (circuitOpen) {
+    throw new Error(
+      "Circuit breaker OPEN: Payment unavailable"
+    );
+  }
+
+  // Allow only one recovery request
+  if (circuitHalfOpen) {
+    if (halfOpenProbeInProgress) {
+      throw new Error(
+        "Circuit breaker HALF-OPEN: Recovery test in progress"
+      );
     }
 
-    if (circuitOpen) {
-        throw new Error("Circuit breaker OPEN: Payment unavailable");
-    }
+    halfOpenProbeInProgress = true;
+
+    logger.info("Circuit breaker recovery test started");
+  }
 }
 
 function recordFailure() {
-    failureCount++;
+  failureCount += 1;
+  halfOpenProbeInProgress = false;
 
-    if (failureCount >= FAILURE_THRESHOLD) {
-        circuitOpen = true;
-        circuitOpenedAt = Date.now();
+  if (failureCount >= FAILURE_THRESHOLD || circuitHalfOpen) {
+    circuitOpen = true;
+    circuitHalfOpen = false;
+    circuitOpenedAt = Date.now();
 
-        logger.error("Circuit breaker OPENED");
-    }
+    logger.error("Circuit breaker OPENED");
+  }
+
+  updateCircuitMetrics();
 }
 
 function recordSuccess() {
-    failureCount = 0;
-    circuitOpen = false;
+  failureCount = 0;
+  circuitOpen = false;
+  circuitHalfOpen = false;
+  halfOpenProbeInProgress = false;
+
+  logger.info("Circuit breaker CLOSED after successful payment");
+
+  updateCircuitMetrics();
 }
 
-// Retry mechanism with exponential backoff
+// ===============================
+// PAYMENT RETRY
+// ===============================
+
 async function retryPayment(operation, maxRetries = 2) {
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        try {
-            return await operation();
-        } catch (error) {
-            if (attempt === maxRetries) {
-                recordFailure();
-                throw error;
-            }
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt === maxRetries) {
+        recordFailure();
+        throw error;
+      }
 
-            const delay = 100 * Math.pow(2, attempt);
+      const delay = 100 * Math.pow(2, attempt);
 
-            logger.warn({
-                attempt: attempt + 1,
-                delay,
-                error: error.message
-            }, "Payment retry");
+      logger.warn(
+        {
+          attempt: attempt + 1,
+          delay,
+          error: error.message
+        },
+        "Payment retry"
+      );
 
-            await new Promise(resolve =>
-                setTimeout(resolve, delay)
-            );
-        }
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
+  }
 }
 
-// Home API
+// ===============================
+// FAILURE RECORDING
+// ===============================
+
+function recordBookingFailure(reason) {
+  bookingCounter.inc({ status: "failed" });
+  failureCounter.inc({
+    component: "booking",
+    reason
+  });
+}
+
+function recordPaymentFailure(reason) {
+  paymentCounter.inc({ status: "failed" });
+  transactionCounter.inc({ status: "failed" });
+
+  failureCounter.inc({
+    component: "payment",
+    reason
+  });
+}
+
+updateCircuitMetrics();
+
+// ===============================
+// HOME & HEALTH
+// ===============================
+
 app.get("/", (req, res) => {
-    res.send("Welcome to RailWatch Backend!");
+  res.send("Welcome to RailWatch Backend!");
 });
 
-// Health check API
 app.get("/api/health", (req, res) => {
-    res.json({
-        status: "UP",
-        service: "RailWatch Backend",
-        circuitBreaker: circuitOpen ? "OPEN" : "CLOSED",
-        timestamp: new Date().toISOString()
-    });
+  res.json({
+    status: "UP",
+    service: "RailWatch Backend",
+    circuitBreaker: circuitOpen
+      ? "OPEN"
+      : circuitHalfOpen
+        ? "HALF_OPEN"
+        : "CLOSED",
+    timestamp: new Date().toISOString()
+  });
 });
 
-// Create ticket booking
-app.post("/api/bookings", async (req, res) => {
-    const span = tracer.startSpan("booking.create");
+// ===============================
+// CREATE BOOKING
+// ===============================
 
+app.post("/api/bookings", (req, res) =>
+  tracer.startActiveSpan("booking.create", async span => {
     try {
-        const { passengerName, source, destination } = req.body;
+      const {
+        passengerName,
+        source,
+        destination
+      } = req.body || {};
 
-        if (!passengerName || !source || !destination) {
-            return res.status(400).json({
-                success: false,
-                message: "Passenger name, source and destination are required"
-            });
-        }
+      if (!passengerName || !source || !destination) {
+        recordBookingFailure("validation");
 
-        const key = req.headers["idempotency-key"];
-
-        if (key && idempotencyKeys.has("booking:" + key)) {
-            return res.json({
-                success: true,
-                message: "Existing booking returned",
-                booking: idempotencyKeys.get("booking:" + key)
-            });
-        }
-
-        const booking = {
-            bookingId: "RW-" + crypto.randomUUID(),
-            passengerName,
-            source,
-            destination,
-            status: "CONFIRMED",
-            createdAt: new Date().toISOString()
-        };
-
-        bookings.set(booking.bookingId, booking);
-
-        if (key) {
-            idempotencyKeys.set("booking:" + key, booking);
-        }
-
-        bookingCounter.inc();
-
-        span.setAttribute("booking.id", booking.bookingId);
-
-        logger.info({
-            bookingId: booking.bookingId,
-            source,
-            destination
-        }, "Booking created");
-
-        res.status(201).json({
-            success: true,
-            message: "Ticket booked successfully",
-            booking
+        span.setStatus({
+          code: SpanStatusCode.ERROR,
+          message: "Invalid booking input"
         });
 
-    } catch (error) {
-        logger.error(error, "Booking failed");
-
-        res.status(500).json({
-            success: false,
-            message: error.message
+        return res.status(400).json({
+          success: false,
+          message: "Passenger name, source and destination are required"
         });
-    } finally {
-        span.end();
-    }
-});
+      }
 
-// Get all bookings
-app.get("/api/bookings", (req, res) => {
-    res.json({
+      const key = req.headers["idempotency-key"];
+
+      if (key && idempotencyKeys.has(`booking:${key}`)) {
+        return res.json({
+          success: true,
+          message: "Existing booking returned",
+          booking: idempotencyKeys.get(`booking:${key}`)
+        });
+      }
+
+      const booking = {
+        bookingId: `RW-${crypto.randomUUID()}`,
+        passengerName,
+        source,
+        destination,
+        status: "CONFIRMED",
+        createdAt: new Date().toISOString()
+      };
+
+      bookings.set(booking.bookingId, booking);
+
+      if (key) {
+        idempotencyKeys.set(`booking:${key}`, booking);
+      }
+
+      bookingCounter.inc({ status: "success" });
+      bookingsInMemory.set(bookings.size);
+
+      span.setAttribute("booking.id", booking.bookingId);
+      span.setAttribute("booking.source", source);
+      span.setAttribute("booking.destination", destination);
+
+      logger.info(
+        {
+          bookingId: booking.bookingId,
+          source,
+          destination
+        },
+        "Booking created"
+      );
+
+      return res.status(201).json({
         success: true,
-        bookings: Array.from(bookings.values())
-    });
-});
-
-// Get booking by ID
-app.get("/api/bookings/:id", (req, res) => {
-    const booking = bookings.get(req.params.id);
-
-    if (!booking) {
-        return res.status(404).json({
-            success: false,
-            message: "Booking not found"
-        });
-    }
-
-    res.json({
-        success: true,
+        message: "Ticket booked successfully",
         booking
-    });
+      });
+    } catch (error) {
+      recordBookingFailure("internal");
+
+      span.recordException(error);
+      span.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: error.message
+      });
+
+      logger.error(
+        { error: error.message },
+        "Booking failed"
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: "Booking failed"
+      });
+    } finally {
+      span.end();
+    }
+  })
+);
+
+// ===============================
+// GET BOOKINGS
+// ===============================
+
+app.get("/api/bookings", (req, res) => {
+  res.json({
+    success: true,
+    bookings: Array.from(bookings.values())
+  });
 });
 
-// Payment API
-app.post("/api/payments", async (req, res) => {
-    const span = tracer.startSpan("payment.process");
+app.get("/api/bookings/:id", (req, res) => {
+  const booking = bookings.get(req.params.id);
+
+  if (!booking) {
+    failureCounter.inc({
+      component: "booking",
+      reason: "not_found"
+    });
+
+    return res.status(404).json({
+      success: false,
+      message: "Booking not found"
+    });
+  }
+
+  return res.json({
+    success: true,
+    booking
+  });
+});
+
+// ===============================
+// PROCESS PAYMENT
+// ===============================
+
+app.post("/api/payments", (req, res) =>
+  tracer.startActiveSpan("payment.process", async span => {
+    let outcomeRecorded = false;
 
     try {
-        const { bookingId, simulateFailure = false } = req.body;
+      const {
+        bookingId,
+        simulateFailure = false
+      } = req.body || {};
 
-        const key = req.headers["idempotency-key"];
+      const key = req.headers["idempotency-key"];
 
-        if (!bookingId) {
-            return res.status(400).json({
-                success: false,
-                message: "Booking ID is required"
-            });
-        }
+      if (!bookingId) {
+        recordPaymentFailure("validation");
+        outcomeRecorded = true;
 
-        const booking = bookings.get(bookingId);
-
-        if (!booking) {
-            return res.status(404).json({
-                success: false,
-                message: "Booking not found"
-            });
-        }
-
-        if (booking.status === "PAID") {
-            return res.json({
-                success: true,
-                message: "Payment already completed",
-                payment: booking.payment
-            });
-        }
-
-        if (key && idempotencyKeys.has("payment:" + key)) {
-            return res.json({
-                success: true,
-                message: "Existing payment returned",
-                payment: idempotencyKeys.get("payment:" + key)
-            });
-        }
-
-        checkCircuit();
-
-        const payment = await retryPayment(async () => {
-
-            // Failure simulation for hackathon demo
-            if (simulateFailure) {
-                failureCounter.inc();
-                throw new Error("Simulated payment failure");
-            }
-
-            return {
-                paymentId: "PAY-" + crypto.randomUUID(),
-                bookingId,
-                amount: 50,
-                status: "SUCCESS",
-                timestamp: new Date().toISOString()
-            };
+        span.setStatus({
+          code: SpanStatusCode.ERROR,
+          message: "Booking ID required"
         });
 
-        recordSuccess();
+        return res.status(400).json({
+          success: false,
+          message: "Booking ID is required"
+        });
+      }
 
-        payments.set(payment.paymentId, payment);
+      const booking = bookings.get(bookingId);
 
-        booking.status = "PAID";
-        booking.payment = payment;
+      if (!booking) {
+        recordPaymentFailure("booking_not_found");
+        outcomeRecorded = true;
 
-        if (key) {
-            idempotencyKeys.set("payment:" + key, payment);
+        span.setStatus({
+          code: SpanStatusCode.ERROR,
+          message: "Booking not found"
+        });
+
+        return res.status(404).json({
+          success: false,
+          message: "Booking not found"
+        });
+      }
+
+      if (booking.status === "PAID") {
+        return res.json({
+          success: true,
+          message: "Payment already completed",
+          payment: booking.payment
+        });
+      }
+
+      if (
+        key &&
+        idempotencyKeys.has(`payment:${key}`)
+      ) {
+        return res.json({
+          success: true,
+          message: "Existing payment returned",
+          payment: idempotencyKeys.get(`payment:${key}`)
+        });
+      }
+
+      checkCircuit();
+
+      const payment = await retryPayment(async () => {
+        if (simulateFailure) {
+          failureCounter.inc({
+            component: "payment",
+            reason: "simulated_attempt"
+          });
+
+          throw new Error("Simulated payment failure");
         }
 
-        paymentCounter.inc({ status: "success" });
+        return {
+          paymentId: `PAY-${crypto.randomUUID()}`,
+          bookingId,
+          amount: 50,
+          status: "SUCCESS",
+          timestamp: new Date().toISOString()
+        };
+      });
 
-        span.setAttribute("booking.id", bookingId);
-        span.setAttribute("payment.id", payment.paymentId);
+      recordSuccess();
 
-        logger.info({
-            bookingId,
-            paymentId: payment.paymentId
-        }, "Payment successful");
+      payments.set(payment.paymentId, payment);
 
-        res.json({
-            success: true,
-            message: "Payment completed successfully",
-            payment
-        });
+      booking.status = "PAID";
+      booking.payment = payment;
 
-    } catch (error) {
-        paymentCounter.inc({ status: "failed" });
+      if (key) {
+        idempotencyKeys.set(`payment:${key}`, payment);
+      }
 
-        logger.error({
-            error: error.message
-        }, "Payment failed");
+      paymentCounter.inc({ status: "success" });
+      transactionCounter.inc({ status: "success" });
 
-        const isCircuitError = error.message.includes("Circuit breaker");
+      paymentsInMemory.set(payments.size);
 
-        res.status(isCircuitError ? 503 : 500).json({
-            success: false,
-            message: error.message,
-            recovery: "Retry or check circuit breaker status"
-        });
+      span.setAttribute("booking.id", bookingId);
+      span.setAttribute("payment.id", payment.paymentId);
+      span.setAttribute("payment.amount", payment.amount);
 
-    } finally {
-        span.end();
-    }
-});
+      logger.info(
+        {
+          bookingId,
+          paymentId: payment.paymentId
+        },
+        "Payment successful"
+      );
 
-// Get all payments
-app.get("/api/payments", (req, res) => {
-    res.json({
+      return res.json({
         success: true,
-        payments: Array.from(payments.values())
-    });
+        message: "Payment completed successfully",
+        payment
+      });
+    } catch (error) {
+      if (!outcomeRecorded) {
+        const reason =
+          error.message.includes("Circuit breaker")
+            ? "circuit_open"
+            : error.message.includes("Simulated")
+              ? "simulated_failure"
+              : "processing";
+
+        recordPaymentFailure(reason);
+      }
+
+      span.recordException(error);
+
+      span.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: error.message
+      });
+
+      logger.error(
+        { error: error.message },
+        "Payment failed"
+      );
+
+      const isCircuitError =
+        error.message.includes("Circuit breaker");
+
+      return res.status(isCircuitError ? 503 : 500).json({
+        success: false,
+        message: error.message,
+        recovery: "Retry or check circuit breaker status"
+      });
+    } finally {
+      span.end();
+    }
+  })
+);
+
+// ===============================
+// GET PAYMENTS
+// ===============================
+
+app.get("/api/payments", (req, res) => {
+  res.json({
+    success: true,
+    payments: Array.from(payments.values())
+  });
 });
 
-// Circuit breaker status
+// ===============================
+// CIRCUIT BREAKER STATUS
+// ===============================
+
 app.get("/api/circuit-breaker", (req, res) => {
-    res.json({
-        state: circuitOpen ? "OPEN" : "CLOSED",
-        failureCount,
-        threshold: FAILURE_THRESHOLD
-    });
+  res.json({
+    state: circuitOpen
+      ? "OPEN"
+      : circuitHalfOpen
+        ? "HALF_OPEN"
+        : "CLOSED",
+    failureCount,
+    threshold: FAILURE_THRESHOLD
+  });
 });
 
-// Prometheus metrics endpoint
+// ===============================
+// PROMETHEUS METRICS
+// ===============================
+
 app.get("/metrics", async (req, res) => {
-    res.set("Content-Type", register.contentType);
-    res.end(await register.metrics());
+  res.set("Content-Type", register.contentType);
+  res.end(await register.metrics());
 });
 
-// Start server
+// ===============================
+// START SERVER
+// ===============================
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-    logger.info({
-        port: PORT
-    }, "RailWatch backend started");
-
+  logger.info(
+    { port: PORT },
+    "RailWatch backend started"
+  );
 });
