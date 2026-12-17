@@ -12,7 +12,27 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-const logger = pino({ level: process.env.LOG_LEVEL || "info" });
+const fs = require("fs");
+const path = require("path");
+
+const logDirectory = path.join(__dirname, "logs");
+
+if (!fs.existsSync(logDirectory)) {
+  fs.mkdirSync(logDirectory, { recursive: true });
+}
+
+const logFile = fs.createWriteStream(
+  path.join(logDirectory, "railwatch.log"),
+  { flags: "a" }
+);
+
+const logger = pino(
+  { level: process.env.LOG_LEVEL || "info" },
+  pino.multistream([
+    { stream: process.stdout },
+    { stream: logFile }
+  ])
+);
 const tracer = trace.getTracer("railwatch-backend");
 
 const bookings = new Map();

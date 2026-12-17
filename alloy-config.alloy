@@ -1,4 +1,8 @@
 
+// ==========================================
+// RAILWATCH - PROMETHEUS METRICS
+// ==========================================
+
 prometheus.scrape "railwatch" {
   targets = [
     {
@@ -23,3 +27,34 @@ prometheus.remote_write "grafana" {
     }
   }
 }
+
+// ==========================================
+// RAILWATCH - LOKI LOG COLLECTION
+// ==========================================
+
+local.file_match "railwatch_logs" {
+  path_targets = [
+    {
+      __path__     = "/workspaces/RailWatch_codeheist/logs/railwatch.log",
+      job          = "railwatch",
+      service_name = "railwatch-backend",
+    },
+  ]
+}
+
+loki.source.file "railwatch" {
+  targets    = local.file_match.railwatch_logs.targets
+  forward_to = [loki.write.grafana.receiver]
+}
+
+loki.write "grafana" {
+  endpoint {
+    url = sys.env("GRAFANA_LOKI_URL") + "/loki/api/v1/push"
+
+    basic_auth {
+      username = sys.env("GRAFANA_LOKI_USERNAME")
+      password = sys.env("GRAFANA_LOKI_PASSWORD")
+    }
+  }
+}
+
