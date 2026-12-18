@@ -1,4 +1,14 @@
 require("dotenv").config();
+const {
+  diag,
+  DiagConsoleLogger,
+  DiagLogLevel
+} = require("@opentelemetry/api");
+
+diag.setLogger(
+  new DiagConsoleLogger(),
+  DiagLogLevel.DEBUG
+);
 
 const { NodeSDK } = require("@opentelemetry/sdk-node");
 const { getNodeAutoInstrumentations } = require("@opentelemetry/auto-instrumentations-node");
@@ -32,7 +42,8 @@ if (!endpoint || !username || !token) {
     instrumentations: [
       getNodeAutoInstrumentations({
         "@opentelemetry/instrumentation-net": { enabled: false },
-        "@opentelemetry/instrumentation-runtime-node": { enabled: false }
+        "@opentelemetry/instrumentation-runtime-node": { enabled: false },
+        "@opentelemetry/instrumentation-pino": { enabled: false }
       })
     ]
   });

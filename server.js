@@ -146,11 +146,27 @@ app.use((req, res, next) => {
     requestCounter.inc(labels);
     requestDuration.observe(labels, duration);
 
-    logger.info(
-      { ...labels, duration },
-      "HTTP request completed"
-    );
-  });
+    const activeSpan = trace.getSpan(
+  require("@opentelemetry/api").context.active()
+);
+
+const spanContext = activeSpan?.spanContext();
+
+logger.info(
+  {
+    ...labels,
+    duration,
+    ...(spanContext
+      ? {
+          trace_id: spanContext.traceId,
+          span_id: spanContext.spanId,
+          trace_flags: spanContext.traceFlags.toString(16)
+        }
+      : {})
+  },
+  "HTTP request completed"
+  );
+});
 
   next();
 });
